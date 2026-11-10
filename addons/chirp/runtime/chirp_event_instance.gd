@@ -1652,6 +1652,10 @@ func _sync_pause() -> void:
 		if not is_nan(gap) and absf(gap) < CLOCK_TRUST:
 			_playhead += gap
 			_clock_doubt = 0
+	if not paused and _processed_usec > 0:
+		# The playhead held still while paused, so the audible position mustn't count the
+		# pause as time played (it would read ahead by the whole pause until the next frame).
+		_processed_usec = Time.get_ticks_usec()
 	for voice in _voices:
 		if voice.player:
 			voice.player.stream_paused = paused or _virtual
