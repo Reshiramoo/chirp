@@ -53,6 +53,7 @@ footsteps.start()
 | float | [get_bar_position](#method-get_bar_position)(audible: bool = true) |
 | float | [get_beat_phase](#method-get_beat_phase)(audible: bool = true) |
 | float | [get_beat_position](#method-get_beat_position)(audible: bool = true) |
+| float | [get_continuous_beat_position](#method-get_continuous_beat_position)(audible: bool = true) |
 | [ChirpEvent](ChirpEvent.md) | [get_event](#method-get_event)() |
 | float | [get_parameter](#method-get_parameter)(parameter_name: String) |
 | bool | [get_paused](#method-get_paused)() |
@@ -77,6 +78,18 @@ footsteps.start()
 | void | [stop](#method-stop)(allow_fadeout: bool = true) |
 
 ## Signals
+
+<a id="signal-clock_corrected"></a>
+### clock_corrected(seconds: float)
+
+The playhead was moved onto the music by `seconds` (positive: forward), on top of the time
+passing: after drifting further than it can be eased back (an uneven audio clock, a stalled
+device), and the small catch-up when resuming from a pause. Positions and beats jump by as much.
+Beats in between aren't emitted again or skipped over smoothly: something that follows the beat
+(see [get_continuous_beat_position()](#method-get_continuous_beat_position)) can ease over the
+jump instead.
+
+---
 
 <a id="signal-destroyed"></a>
 ### destroyed()
@@ -302,6 +315,19 @@ Beats since the TEMPO marker in effect: `0.0` on its bar 1 beat 1, the same grid
 [timeline_beat](#signal-timeline_beat) counts on (120 BPM from `0` before any TEMPO marker).
 Fractional. With `audible`, at [get_audible_position()](#method-get_audible_position); otherwise at
 the playhead.
+
+---
+
+<a id="method-get_continuous_beat_position"></a>
+### float get_continuous_beat_position(audible: bool = true)
+
+Beats played since [start()](#method-start), counting on through loop regions and transitions
+instead of going back with them: [get_beat_position()](#method-get_beat_position) returns to the
+loop's start each time it loops, this keeps rising. For things that follow the music over a long
+time (a character moving on the beat). A seek with
+[set_timeline_position()](#method-set_timeline_position) moves it like any position, and so does a
+clock correction (see [clock_corrected](#signal-clock_corrected)). Right after a loop it stays right
+while the audible position still reads before the loop's start.
 
 ---
 

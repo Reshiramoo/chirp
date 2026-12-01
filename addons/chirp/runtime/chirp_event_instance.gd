@@ -28,6 +28,12 @@ signal sound_stopped(instrument: ChirpInstrument, stream: AudioStream)
 ## Emitted when the instance goes virtual (over the voice budget, or too quiet to hear) or comes
 ## back. See is_virtual().
 signal virtual_changed(virtual: bool)
+## The playhead was moved onto the music by [param seconds] (positive: forward), on top of the
+## time passing: after drifting further than it can be eased back (an uneven audio clock, a
+## stalled device), and the small catch-up when resuming from a pause. Positions and beats jump
+## by as much. Beats in between aren't emitted again or skipped over smoothly: something that
+## follows the beat (see get_continuous_beat_position) can ease over the jump instead.
+signal clock_corrected(seconds: float)
 
 enum State { STOPPED, PLAYING, STOPPING }
 
@@ -92,6 +98,7 @@ var _panner: AudioEffectPanner # appended to the effects when the event has PAN 
 # Timeline playback (TIMELINE events only)
 var _timeline: Timeline
 var _playhead := 0.0
+var _beats_carried := 0.0 # beats the timeline's own jumps went back (see get_continuous_beat_position)
 var _sustain: Timeline.Mark # the sustain point holding the playhead, if any
 var _released_sustains := {} # Mark -> true: let past for the rest of this pass
 var _jump := {} # pending (quantized) transition: {time, target: Mark, marker: ChirpMarker}
@@ -207,6 +214,7 @@ func start() -> void:
 			_schedule_next_consecutive()
 		ChirpEvent.SheetMode.TIMELINE:
 			_playhead = 0.0
+			_beats_carried = 0.0
 			_reset_timeline_pass()
 			_emit_timeline_events(-Timeline.EPSILON, 0.0)
 			_sync_entries()
@@ -342,6 +350,18 @@ func get_beat_position(audible := true) -> float:
 	return _timeline.beats_at(get_audible_position() if audible else _playhead)
 
 
+## Beats played since start(), counting on through loop regions and transitions instead of
+## going back with them: get_beat_position() returns to the loop's start each time it loops,
+## this keeps rising. For things that follow the music over a long time (a character moving on
+## the beat). A seek with set_timeline_position() moves it like any position, and so does a
+## clock correction (see clock_corrected). Right after a loop it stays right while the audible
+## position still reads before the loop's start.
+func get_continuous_beat_position(audible := true) -> float:
+	if _timeline == null:
+		return 0.0
+	return get_beat_position(audible) + _beats_carried
+
+
 ## Bars since the TEMPO marker in effect (0.0 at its first bar). Fractional.
 func get_bar_position(audible := true) -> float:
 	if _timeline == null:
@@ -383,7 +403,7 @@ func set_timeline_position(position: float) -> void:
 	if _timeline == null:
 		_chirp._warn("Chirp: set_timeline_position() needs a TIMELINE event.")
 		return
-	_jump_to(maxf(position, 0.0))
+	_jump_to(maxf(position, 0.0), false)
 	if is_playing():
 		_sync_entries()
 		_jumped = false
@@ -679,7 +699,11 @@ func _schedule_transition(from: float, to: float) -> void:
 		return
 
 
-func _jump_to(time: float) -> void:
+## Moves the playhead to [param time]. [param carry]: the timeline's own jump (a loop, a
+## transition), so get_continuous_beat_position() counts on from where it was.
+func _jump_to(time: float, carry := true) -> void:
+	if carry and _timeline:
+		_beats_carried += _timeline.beats_at(_playhead) - _timeline.beats_at(time)
 	_clock_doubt = 0
 	_bridge = {}
 	_playhead = time
@@ -824,6 +848,7 @@ func _follow_audio_clock() -> void:
 		if _clock_doubt >= CLOCK_PATIENCE:
 			_playhead += error # straight to the music (beats in between are skipped or repeated)
 			_clock_doubt = 0
+			clock_corrected.emit(error)
 		return
 	_clock_doubt = 0
 	_clock_nudge = error * CLOCK_FOLLOW
@@ -1652,6 +1677,8 @@ func _sync_pause() -> void:
 		if not is_nan(gap) and absf(gap) < CLOCK_TRUST:
 			_playhead += gap
 			_clock_doubt = 0
+			if gap != 0.0:
+				clock_corrected.emit(gap)
 	if not paused and _processed_usec > 0:
 		# The playhead held still while paused, so the audible position mustn't count the
 		# pause as time played (it would read ahead by the whole pause until the next frame).
