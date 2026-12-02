@@ -1,19 +1,24 @@
 @tool
 extends EditorDock
 ## The Chirp dock: every event from the sound directories, plus the snapshots, VCAs and
-## global parameters of the ChirpConfig. Selecting an item inspects it and loads it into
-## the preview dock; double-clicking also plays it.
+## global parameters of the ChirpConfig. Selecting an item shows its details below the list,
+## loads it into the Chirp Event dock and inspects it (unless the Inspector shares this dock's
+## tab group: then switching to it would hide the list). Double-clicking also plays it.
+## Dragging an event drops its file; with Ctrl/Cmd held, its event path (for scripts).
 
 signal item_selected(item: Variant) # String event path or a ChirpSnapshot / ChirpVCA / ChirpParameter
 signal item_activated(item: Variant)
 
 const RESOURCE_EXTENSIONS: Array[String] = ["tres", "res"]
+enum Menu { COPY_PATH, COPY_ONE_SHOT, COPY_INSTANCE, INSPECT, SHOW_FILE }
 
 var _plugin: EditorPlugin
 var _chirp: Node # the editor's preview copy of Chirp
 var _search: LineEdit
 var _tree: Tree
 var _create_button: Button
+var _details: RichTextLabel
+var _context := PopupMenu.new()
 
 
 func setup(plugin: EditorPlugin, chirp: Node) -> void:
@@ -22,7 +27,7 @@ func setup(plugin: EditorPlugin, chirp: Node) -> void:
 	title = "Chirp"
 	_set_dock_icon(self, "chirp.svg")
 	layout_key = "chirp_browser"
-	default_slot = DOCK_SLOT_RIGHT_UL
+	default_slot = DOCK_SLOT_RIGHT_BL # under the Inspector, so both stay in view
 	available_layouts = DOCK_LAYOUT_VERTICAL | DOCK_LAYOUT_FLOATING
 
 	var box := VBoxContainer.new()
@@ -51,7 +56,22 @@ func setup(plugin: EditorPlugin, chirp: Node) -> void:
 	_tree.item_selected.connect(_on_item_selected)
 	_tree.item_activated.connect(_on_item_activated)
 	_tree.set_drag_forwarding(_get_tree_drag_data, Callable(), Callable())
+	_tree.allow_rmb_select = true
+	_tree.item_mouse_selected.connect(func(at: Vector2, button: int) -> void:
+		if button == MOUSE_BUTTON_RIGHT:
+			_open_context(_tree.get_screen_position() + at))
+	_tree.tooltip_text = "Drag an event onto a resource slot to use it; Ctrl/Cmd+drag into a script to paste its event path"
 	box.add_child(_tree)
+
+	_details = RichTextLabel.new()
+	_details.bbcode_enabled = true
+	_details.fit_content = true
+	_details.selection_enabled = true
+	_details.scroll_active = false
+	_details.visible = false
+	box.add_child(_details)
+	_context.id_pressed.connect(_on_context)
+	add_child(_context)
 
 	_create_button = Button.new()
 	_create_button.text = "Create Emitter"
@@ -141,17 +161,139 @@ func _selected() -> Variant:
 func _on_item_selected() -> void:
 	var selected: Variant = _selected()
 	_create_button.disabled = not selected is String
+	_details.visible = selected != null
 	if selected == null:
 		return
+	_details.text = details_text(selected)
+	if not inspector_shares_tabs():
+		_inspect(selected)
+	item_selected.emit(selected)
+
+
+func _inspect(selected: Variant) -> void:
 	if selected is String:
 		var file: String = _chirp.events.get_event_file(selected)
 		if file.get_extension() in RESOURCE_EXTENSIONS:
 			EditorInterface.edit_resource(load(file))
 		elif not file.is_empty():
 			EditorInterface.select_file(file)
-	else:
+	elif selected is Resource:
 		EditorInterface.edit_resource(selected)
-	item_selected.emit(selected)
+
+
+## True when the Inspector is a tab in the same dock as this one: inspecting would then switch
+## the tab away from the list.
+func inspector_shares_tabs() -> bool:
+	var mine := _tab_container(self)
+	return mine != null and mine == _tab_container(EditorInterface.get_inspector())
+
+
+static func _tab_container(node: Node) -> TabContainer:
+	while node:
+		if node is TabContainer:
+			return node
+		node = node.get_parent()
+	return null
+
+
+## What the details panel shows for [param item] (an event path, or a snapshot, VCA or global
+## parameter): enough to use it from code without opening the Inspector.
+func details_text(item: Variant) -> String:
+	var muted := "[color=#%s]" % EditorInterface.get_editor_theme().get_color(&"disabled_font_color", &"Editor").to_html(false)
+	if item is ChirpSnapshot:
+		return "[b]%s[/b]\n%ssnapshot · %d bus override(s)[/color]" % [item.name, muted, item.bus_overrides.size()]
+	if item is ChirpVCA:
+		return "[b]%s[/b]\n%sVCA over %s[/color]" % [item.name, muted, ", ".join(item.buses)]
+	if item is ChirpParameter:
+		return "[b]%s[/b]\n%sglobal parameter · %s[/color]" % [item.name, muted, _range_text(item)]
+	if not item is String:
+		return ""
+	var file: String = _chirp.events.get_event_file(item)
+	var lines := PackedStringArray(["[b]%s[/b]" % item, muted + file + "[/color]"])
+	var event: ChirpEvent = _chirp.events.get_event(item)
+	if event == null:
+		return "\n".join(lines)
+	var facts := PackedStringArray([ChirpEvent.SheetMode.keys()[event.sheet_mode].to_lower().replace("_", " ")])
+	var length := _event_length(event)
+	if length > 0.0:
+		facts.append("%.2f s" % length)
+	for marker in event.markers:
+		if marker and marker.kind == ChirpMarker.Kind.TEMPO:
+			facts.append("%s BPM %d/%d" % [_number(marker.bpm), marker.beats_per_bar, marker.beat_unit])
+			break
+	if not event.bus.is_empty():
+		facts.append(event.bus)
+	if event.persistent or not event.is_one_shot():
+		facts.append("loops / persistent")
+	lines.append(muted + " · ".join(facts) + "[/color]")
+	var params := PackedStringArray()
+	for parameter in event.parameters:
+		if parameter:
+			params.append("%s %s" % [parameter.name, _range_text(parameter)])
+	if not params.is_empty():
+		lines.append("Parameters: " + ", ".join(params))
+	var names := PackedStringArray()
+	for marker in event.markers:
+		if marker and marker.kind in [ChirpMarker.Kind.MARKER, ChirpMarker.Kind.DESTINATION] and marker.name:
+			names.append(marker.name)
+	if not names.is_empty():
+		lines.append("Markers: " + ", ".join(names))
+	return "\n".join(lines)
+
+
+static func _range_text(parameter: ChirpParameter) -> String:
+	if parameter.kind == ChirpParameter.Kind.LABELED and not parameter.labels.is_empty():
+		return "(%s)" % ", ".join(parameter.labels)
+	return "%s–%s" % [_number(parameter.get_min()), _number(parameter.get_max())]
+
+
+## 90 -> "90", 0.25 -> "0.25".
+static func _number(value: float) -> String:
+	value = snappedf(value, 0.01)
+	return str(int(value)) if is_equal_approx(value, roundf(value)) else str(value)
+
+
+static func _event_length(event: ChirpEvent) -> float:
+	if event.sheet_mode == ChirpEvent.SheetMode.TIMELINE:
+		return ChirpEventInstance.Timeline.new(event).length
+	var longest := 0.0
+	for instrument in event.instruments:
+		if instrument:
+			longest = maxf(longest, instrument.get_length())
+	return longest
+
+
+func _open_context(at: Vector2) -> void:
+	var selected: Variant = _selected()
+	if selected == null:
+		return
+	_context.clear()
+	if selected is String:
+		_context.add_icon_item(_icon("ActionCopy"), "Copy Event Path", Menu.COPY_PATH)
+		_context.add_icon_item(_icon("ActionCopy"), "Copy Chirp.play_one_shot(...)", Menu.COPY_ONE_SHOT)
+		_context.add_icon_item(_icon("ActionCopy"), "Copy Chirp.create_instance(...)", Menu.COPY_INSTANCE)
+		_context.add_separator()
+	_context.add_icon_item(_icon("Edit"), "Inspect", Menu.INSPECT)
+	if selected is String and not String(_chirp.events.get_event_file(selected)).is_empty():
+		_context.add_icon_item(_icon("Filesystem"), "Show in FileSystem", Menu.SHOW_FILE)
+	_context.position = Vector2i(at)
+	_context.reset_size()
+	_context.popup()
+
+
+func _on_context(id: int) -> void:
+	var selected: Variant = _selected()
+	match id:
+		Menu.COPY_PATH:
+			DisplayServer.clipboard_set(selected)
+		Menu.COPY_ONE_SHOT:
+			DisplayServer.clipboard_set('Chirp.play_one_shot("%s")' % selected)
+		Menu.COPY_INSTANCE:
+			DisplayServer.clipboard_set('var %s := Chirp.create_instance("%s")' % [String(selected).get_file().to_snake_case(), selected])
+		Menu.INSPECT:
+			_inspect(selected)
+		Menu.SHOW_FILE:
+			EditorInterface.select_file(_chirp.events.get_event_file(selected))
 
 
 func _on_item_activated() -> void:
@@ -164,13 +306,23 @@ func _get_tree_drag_data(at_position: Vector2) -> Variant:
 	var item := _tree.get_item_at_position(at_position)
 	if item == null or not item.get_metadata(0) is String:
 		return null
-	var file: String = _chirp.events.get_event_file(item.get_metadata(0))
-	if file.is_empty():
+	var as_event_path := Input.is_key_pressed(KEY_CTRL) or Input.is_key_pressed(KEY_META)
+	var data: Variant = drag_data_for(item.get_metadata(0), as_event_path)
+	if data:
+		var label := Label.new()
+		label.text = '"%s"' % data.files[0] if as_event_path else "%s  (%s)" % [item.get_metadata(0), data.files[0].get_file()]
+		set_drag_preview(label)
+	return data
+
+
+## What dragging event [param path] carries: its file (for resource slots), or with
+## [param as_event_path] (Ctrl/Cmd held) the event path itself, sent like a file so the script
+## editor pastes it as a quoted string ("event:/sfxs/coin").
+func drag_data_for(path: String, as_event_path: bool) -> Variant:
+	var file: String = _chirp.events.get_event_file(path)
+	if file.is_empty() and not as_event_path:
 		return null
-	var label := Label.new()
-	label.text = item.get_metadata(0)
-	set_drag_preview(label)
-	return {type = "files", files = PackedStringArray([file])}
+	return {type = "files", files = PackedStringArray([path if as_event_path else file])}
 
 
 func _create_emitter() -> void:
