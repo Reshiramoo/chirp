@@ -27,7 +27,7 @@ func setup(plugin: EditorPlugin, chirp: Node) -> void:
 	title = "Chirp"
 	_set_dock_icon(self, "chirp.svg")
 	layout_key = "chirp_browser"
-	default_slot = DOCK_SLOT_RIGHT_BL # under the Inspector, so both stay in view
+	default_slot = DOCK_SLOT_LEFT_BR # with the FileSystem dock, away from the Inspector
 	available_layouts = DOCK_LAYOUT_VERTICAL | DOCK_LAYOUT_FLOATING
 
 	var box := VBoxContainer.new()
